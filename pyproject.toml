@@ -1,0 +1,45 @@
+[project]
+name = "discord-tts"
+version = "0.1.0"
+description = "Low-latency ElevenLabs TTS for a mute friend on Discord: server voice bot + local DM bridge."
+requires-python = ">=3.13"
+dependencies = [
+    "audioop-lts>=0.2.2",
+    "davey>=0.2.0",              # Discord DAVE voice E2EE (avoids close code 4017)
+    "discord-py[voice]>=2.7.1",  # pulls in PyNaCl
+    "elevenlabs>=2.81.0",
+    "fastapi>=0.165.2",
+    "httpx>=0.29.0",
+    "pynput>=1.8.2",
+    "python-dotenv>=1.2.4",
+    "sounddevice>=0.5.6",
+    "soundfile>=0.14.0",
+    "uvicorn[standard]>=0.56.0",
+]
+
+# Flat-module app: not built/installed as a package.
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+extend-exclude = ["cache"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC"]
+# RUF001/RUF003: the sanitizer intentionally contains emoji / ambiguous unicode.
+ignore = ["RUF001", "RUF003"]
