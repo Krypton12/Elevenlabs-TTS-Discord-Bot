@@ -1,4 +1,4 @@
-# Discord TTS (ElevenLabs)
+# Discord TTS (ElevenLabs) Version B0.1
 
 Reads a friend's Discord messages aloud with ElevenLabs voices, with low latency:
 
