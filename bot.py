@@ -27,8 +27,9 @@ from typing import Any
 import discord
 from discord import app_commands
 
+from coalescer import MessageCoalescer
 from config_manager import AppConfig, ConfigManager
-from sanitizer import KNOWN_TAGS, apply_default_emotion, sanitize
+from sanitizer import KNOWN_TAGS, sanitize
 from tts_engine import TTSEngine, TTSError
 
 log = logging.getLogger(__name__)
@@ -56,132 +57,6 @@ def engine_from_config(cfg: AppConfig, api_key: str | None) -> TTSEngine:
         language_code=cfg.language_code,
         cache_max_chars=cfg.cache_max_chars,
     )
-
-
-# =============================================================== coalescer
-
-CoalesceKey = tuple[int, int]  # (guild_id, user_id)
-FlushCallback = Callable[[CoalesceKey, str, str], None]  # (key, final_text, voice_id)
-
-_TERMINAL_PUNCTUATION = (".", "!", "?", "…", ",", ";", ":")
-
-
-def merge_parts(parts: list[str]) -> str:
-    """Join consecutive messages into one utterance with natural pauses.
-
-    ``["hey", "how are you"]`` -> ``"hey. how are you"``
-    """
-    cleaned = [p.strip() for p in parts if p.strip()]
-    out = [
-        p if i == len(cleaned) - 1 or p.endswith(_TERMINAL_PUNCTUATION) else f"{p}."
-        for i, p in enumerate(cleaned)
-    ]
-    return " ".join(out)
-
-
-@dataclass
-class _Pending:
-    parts: list[str]
-    voice_id: str
-    default_emotion: str | None
-    started: float
-    handle: asyncio.TimerHandle | None = None
-
-
-class MessageCoalescer:
-    """Per-user debouncer that merges message bursts into one TTS request.
-
-    * A message whose final text is already in the disk cache is emitted
-      **immediately** (zero latency, zero credits). Any older buffered text from
-      the same user is flushed first so playback order is preserved.
-    * Otherwise the message is buffered; the buffer is flushed ``delay`` seconds
-      after the user's *last* message, but never later than ``max_wait`` seconds
-      after the first one, and early if merging would exceed ``max_chars``.
-    * The user's default emotion is applied once to the merged text (not per part).
-    """
-
-    def __init__(
-        self,
-        on_flush: FlushCallback,
-        is_cached: Callable[[str, str], bool],
-        *,
-        delay: float = 1.2,
-        max_wait: float = 3.0,
-        max_chars: int = 180,
-    ) -> None:
-        self._on_flush = on_flush
-        self._is_cached = is_cached
-        self.delay = delay
-        self.max_wait = max_wait
-        self.max_chars = max_chars
-        self._pending: dict[CoalesceKey, _Pending] = {}
-
-    def has_pending(self, key: CoalesceKey) -> bool:
-        return key in self._pending
-
-    def submit(
-        self,
-        key: CoalesceKey,
-        text: str,
-        voice_id: str,
-        default_emotion: str | None = None,
-    ) -> str:
-        """Add a sanitized message. Returns ``"immediate"`` or ``"buffered"``."""
-        loop = asyncio.get_running_loop()
-
-        single = apply_default_emotion(text, default_emotion)
-        if self._is_cached(single, voice_id):
-            self.flush(key)  # keep order: older buffered text plays first
-            self._emit(key, single, voice_id)
-            return "immediate"
-
-        pending = self._pending.get(key)
-        if pending is not None and (
-            pending.voice_id != voice_id
-            or pending.default_emotion != default_emotion
-            or len(merge_parts([*pending.parts, text])) > self.max_chars
-        ):
-            self.flush(key)
-            pending = None
-
-        now = loop.time()
-        if pending is None:
-            pending = _Pending([text], voice_id, default_emotion, started=now)
-            self._pending[key] = pending
-        else:
-            pending.parts.append(text)
-            if pending.handle:
-                pending.handle.cancel()
-
-        wait = min(self.delay, max(0.0, pending.started + self.max_wait - now))
-        pending.handle = loop.call_later(wait, self.flush, key)
-        return "buffered"
-
-    def flush(self, key: CoalesceKey) -> bool:
-        """Emit the user's buffered text now. Returns False if nothing was pending."""
-        pending = self._pending.pop(key, None)
-        if pending is None:
-            return False
-        if pending.handle:
-            pending.handle.cancel()
-        text = apply_default_emotion(merge_parts(pending.parts), pending.default_emotion)
-        self._emit(key, text, pending.voice_id)
-        return True
-
-    def cancel_guild(self, guild_id: int) -> int:
-        """Drop (without speaking) all buffered text for a guild."""
-        keys = [k for k in self._pending if k[0] == guild_id]
-        for key in keys:
-            pending = self._pending.pop(key)
-            if pending.handle:
-                pending.handle.cancel()
-        return len(keys)
-
-    def _emit(self, key: CoalesceKey, text: str, voice_id: str) -> None:
-        try:
-            self._on_flush(key, text, voice_id)
-        except Exception:
-            log.exception("Coalescer flush callback failed")
 
 
 # ================================================================== player
@@ -339,11 +214,15 @@ class TTSBot(discord.Client):
         self.cm = config
         self.engine = engine
         self.dev_guild_id = dev_guild_id
+        # Discord application owner (or team members); filled in setup_hook.
+        self.owner_ids: set[int] = set()
         self.tree = app_commands.CommandTree(self)
         self.tree.add_command(build_tts_group(self))
         self.tree.on_error = self._on_app_command_error
         self.players: dict[int, GuildPlayer] = {}
         self.bound_channels: dict[int, int] = {}  # guild_id -> text channel id
+        # Guilds where only the bound channel is read (not the voice channel's chat).
+        self.channel_only: set[int] = set()
         self._last_error_notice: dict[int, float] = {}
         self._background: set[asyncio.Task[Any]] = set()
         cfg = config.config
@@ -357,6 +236,7 @@ class TTSBot(discord.Client):
 
     # ------------------------------------------------------------ lifecycle
     async def setup_hook(self) -> None:
+        await self._load_owner_ids()
         if self.dev_guild_id:
             guild = discord.Object(id=self.dev_guild_id)
             self.tree.copy_global_to(guild=guild)
@@ -369,6 +249,25 @@ class TTSBot(discord.Client):
 
     async def on_ready(self) -> None:
         log.info("Logged in as %s (id=%s)", self.user, getattr(self.user, "id", "?"))
+
+    async def _load_owner_ids(self) -> None:
+        try:
+            app = self.application or await self.application_info()
+        except discord.HTTPException as exc:
+            log.warning("Could not fetch application owner: %s", exc)
+            return
+        if app.team:
+            self.owner_ids = {m.id for m in app.team.members}
+        elif app.owner:
+            self.owner_ids = {app.owner.id}
+        log.info("Bot owner id(s): %s", ", ".join(map(str, self.owner_ids)) or "none")
+
+    def is_admin(self, interaction: discord.Interaction) -> bool:
+        """Server admin (Manage Server in this channel) or the bot's owner."""
+        if interaction.user.id in self.owner_ids:
+            return True
+        perms = getattr(interaction, "permissions", None)
+        return getattr(perms, "manage_guild", False) is True
 
     async def _warm_voice_cache(self) -> None:
         try:
@@ -395,11 +294,12 @@ class TTSBot(discord.Client):
     async def cleanup_guild(self, guild_id: int) -> None:
         self.coalescer.cancel_guild(guild_id)
         self.bound_channels.pop(guild_id, None)
+        self.channel_only.discard(guild_id)
         player = self.players.pop(guild_id, None)
         if player is not None:
             await player.close()
 
-    def _on_coalesced(self, key: CoalesceKey, text: str, voice_id: str) -> None:
+    def _on_coalesced(self, key: tuple[int, int], text: str, voice_id: str) -> None:
         player = self.players.get(key[0])
         if player is None or player.voice_client is None:
             return
@@ -413,7 +313,11 @@ class TTSBot(discord.Client):
         channel_id = self.bound_channels.get(guild_id)
         channel = self.get_channel(channel_id) if channel_id else None
         if isinstance(channel, discord.abc.Messageable):
-            self._spawn(channel.send(f"⚠️ TTS failed: {exc}"))
+            self._spawn(
+                channel.send(
+                    f"⚠️ TTS failed: {exc}", allowed_mentions=discord.AllowedMentions.none()
+                )
+            )
 
     # -------------------------------------------------------------- events
     def should_read(self, message: Any) -> bool:
@@ -424,7 +328,11 @@ class TTSBot(discord.Client):
             return False
         allowed = {bound}
         vc = message.guild.voice_client
-        if vc is not None and getattr(vc, "channel", None) is not None:
+        if (
+            message.guild.id not in self.channel_only
+            and vc is not None
+            and getattr(vc, "channel", None) is not None
+        ):
             allowed.add(vc.channel.id)  # the voice channel's built-in text chat
         if message.channel.id not in allowed:
             return False
@@ -488,7 +396,11 @@ async def reply(
     ephemeral: bool = True,
 ) -> None:
     """Respond whether or not the interaction was already deferred/answered."""
-    kwargs: dict[str, Any] = {"ephemeral": ephemeral}
+    # Never ping anyone: display names and voice names are user-controlled.
+    kwargs: dict[str, Any] = {
+        "ephemeral": ephemeral,
+        "allowed_mentions": discord.AllowedMentions.none(),
+    }
     if content is not None:
         kwargs["content"] = content
     if embed is not None:
@@ -497,6 +409,14 @@ async def reply(
         await interaction.followup.send(**kwargs)
     else:
         await interaction.response.send_message(**kwargs)
+
+
+def display(user: Any) -> str:
+    """A user's display name, safe to embed in bold markdown."""
+    return discord.utils.escape_markdown(user.display_name)
+
+
+ADMIN_ONLY = "🔒 Only server admins (Manage Server) or the bot owner can do that."
 
 
 # ============================================================ slash commands
@@ -532,6 +452,24 @@ def build_tts_group(bot: TTSBot) -> app_commands.Group:
         options = ["none", *KNOWN_TAGS]
         return [app_commands.Choice(name=o, value=o) for o in options if q in o][:25]
 
+    async def settings_target_or_reply(
+        interaction: discord.Interaction, user: discord.User | None
+    ) -> Any:
+        """Whose settings to change, or None (after replying) if not allowed.
+
+        Targets may change their own voice/emotion; anything else needs admin.
+        """
+        subject = user or interaction.user
+        if bot.is_admin(interaction):
+            return subject
+        if subject.id != interaction.user.id:
+            await reply(interaction, "🔒 Only server admins can change another user's settings.")
+            return None
+        if not bot.cm.is_target(subject.id):
+            await reply(interaction, "🔒 Only users whose messages are read aloud can do that.")
+            return None
+        return subject
+
     async def resolve_voice_or_reply(interaction: discord.Interaction, query: str) -> Any:
         try:
             voice = await bot.engine.resolve_voice(query)
@@ -565,12 +503,28 @@ def build_tts_group(bot: TTSBot) -> app_commands.Group:
         player = bot.get_player(interaction.guild.id)
         player.voice_client = vc
         bot.bound_channels[interaction.guild.id] = interaction.channel_id
+        bot.channel_only.discard(interaction.guild.id)
         n = len(bot.cm.config.targets)
         await reply(
             interaction,
             f"🔊 Joined **{channel.name}**. Reading {n} target user(s) from "
             f"<#{interaction.channel_id}> (and the voice channel chat). "
             "Start a message with `//` to stay silent.",
+            ephemeral=False,
+        )
+
+    @tts.command(name="channel", description="Read target users only in this channel")
+    async def channel_cmd(interaction: discord.Interaction) -> None:
+        guild_id = interaction.guild_id
+        if guild_id is None or guild_id not in bot.bound_channels:
+            await reply(interaction, "❌ I'm not in a voice channel. Use `/tts join` first.")
+            return
+        bot.bound_channels[guild_id] = interaction.channel_id
+        bot.channel_only.add(guild_id)
+        await reply(
+            interaction,
+            f"📌 Now reading target users **only** in <#{interaction.channel_id}>. "
+            "Use `/tts join` again to also read the voice channel chat.",
             ephemeral=False,
         )
 
@@ -600,6 +554,9 @@ def build_tts_group(bot: TTSBot) -> app_commands.Group:
     async def target_add(
         interaction: discord.Interaction, user: discord.User, voice: str | None = None
     ) -> None:
+        if not bot.is_admin(interaction):
+            await reply(interaction, ADMIN_ONLY)
+            return
         voice_info = None
         if voice:
             await interaction.response.defer()
@@ -613,16 +570,17 @@ def build_tts_group(bot: TTSBot) -> app_commands.Group:
         )
         voice_note = f" with voice **{voice_info.name}**" if voice_info else ""
         verb = "Now reading" if added else "Already reading"
-        await reply(interaction, f"✅ {verb} **{user.display_name}**{voice_note}.", ephemeral=False)
+        await reply(interaction, f"✅ {verb} **{display(user)}**{voice_note}.", ephemeral=False)
 
     @target.command(name="remove", description="Stop reading this user's messages")
     async def target_remove(interaction: discord.Interaction, user: discord.User) -> None:
+        if not bot.is_admin(interaction):
+            await reply(interaction, ADMIN_ONLY)
+            return
         if bot.cm.remove_target(user.id):
-            await reply(
-                interaction, f"✅ Stopped reading **{user.display_name}**.", ephemeral=False
-            )
+            await reply(interaction, f"✅ Stopped reading **{display(user)}**.", ephemeral=False)
         else:
-            await reply(interaction, f"**{user.display_name}** is not a target.")
+            await reply(interaction, f"**{display(user)}** is not a target.")
 
     @target.command(name="list", description="Show whose messages are read aloud")
     async def target_list(interaction: discord.Interaction) -> None:
@@ -639,10 +597,15 @@ def build_tts_group(bot: TTSBot) -> app_commands.Group:
         await reply(interaction, embed=embed)
 
     # ---------------------------------------------------------- voice/emotion
-    @tts.command(name="voice", description="Assign an ElevenLabs voice to a user")
-    @app_commands.describe(user="Whose voice to change", voice="Voice name or ID")
+    @tts.command(name="voice", description="Set your (or, as admin, someone's) TTS voice")
+    @app_commands.describe(voice="Voice name or ID", user="Whose voice to change (default: you)")
     @app_commands.autocomplete(voice=voice_autocomplete)
-    async def voice_cmd(interaction: discord.Interaction, user: discord.User, voice: str) -> None:
+    async def voice_cmd(
+        interaction: discord.Interaction, voice: str, user: discord.User | None = None
+    ) -> None:
+        user = await settings_target_or_reply(interaction, user)
+        if user is None:
+            return
         await interaction.response.defer()
         voice_info = await resolve_voice_or_reply(interaction, voice)
         if voice_info is None:
@@ -650,25 +613,30 @@ def build_tts_group(bot: TTSBot) -> app_commands.Group:
         bot.cm.set_voice(user.id, voice_info.voice_id, voice_info.name)
         await reply(
             interaction,
-            f"🎙️ **{user.display_name}** now speaks with **{voice_info.name}**.",
+            f"🎙️ **{display(user)}** now speaks with **{voice_info.name}**.",
             ephemeral=False,
         )
 
-    @tts.command(name="emotion", description="Set or clear a user's default emotion tag")
-    @app_commands.describe(user="Whose default emotion", emotion="e.g. cheerful, or 'none'")
+    @tts.command(name="emotion", description="Set or clear your default emotion tag")
+    @app_commands.describe(
+        emotion="e.g. cheerful, or 'none'", user="Whose default emotion (default: you)"
+    )
     @app_commands.autocomplete(emotion=emotion_autocomplete)
     async def emotion_cmd(
-        interaction: discord.Interaction, user: discord.User, emotion: str
+        interaction: discord.Interaction, emotion: str, user: discord.User | None = None
     ) -> None:
+        user = await settings_target_or_reply(interaction, user)
+        if user is None:
+            return
         try:
             tag = bot.cm.set_emotion(user.id, emotion)
         except ValueError as exc:
             await reply(interaction, f"❌ {exc}")
             return
         if tag:
-            msg = f"🎭 Default emotion for **{user.display_name}** is now `{tag}`."
+            msg = f"🎭 Default emotion for **{display(user)}** is now `{tag}`."
         else:
-            msg = f"🎭 Cleared the default emotion for **{user.display_name}**."
+            msg = f"🎭 Cleared the default emotion for **{display(user)}**."
         await reply(interaction, msg, ephemeral=False)
 
     # ------------------------------------------------------------ info cmds
@@ -698,6 +666,9 @@ def build_tts_group(bot: TTSBot) -> app_commands.Group:
 
     @tts.command(name="quota", description="Show remaining ElevenLabs characters")
     async def quota_cmd(interaction: discord.Interaction) -> None:
+        if not bot.is_admin(interaction):
+            await reply(interaction, ADMIN_ONLY)
+            return
         await interaction.response.defer(ephemeral=True)
         try:
             q = await bot.engine.get_quota()

@@ -71,7 +71,9 @@ class AppConfig:
     custom_emoji_mode: Literal["name", "remove"] = "name"
     bridge_host: str = "127.0.0.1"
     bridge_port: int = 8765
-    skip_hotkey: str = "<f9>"  # pynput GlobalHotKeys syntax
+    skip_hotkey: str = "<f9>"  # pynput GlobalHotKeys syntax; "" disables the hotkey
+    # sounddevice output device for DM playback: index, name substring, or None = default.
+    local_audio_device: int | str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AppConfig:

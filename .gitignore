@@ -1,8 +1,23 @@
+# Secrets / local config (never commit)
 .env
+.env.*
+!.env.example
+config.json
+
+# Python / tooling
 .venv/
 __pycache__/
+*.py[cod]
 .pytest_cache/
 .ruff_cache/
+
+# Runtime
 cache/
-config.json
 *.tmp
+*.log
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

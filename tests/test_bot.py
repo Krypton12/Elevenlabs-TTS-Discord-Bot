@@ -9,47 +9,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fakes import FakeEngine
 
-from bot import GuildPlayer, MessageCoalescer, TTSBot, merge_parts
+from bot import GuildPlayer, TTSBot
+from coalescer import MessageCoalescer, merge_parts
 from config_manager import DEFAULT_VOICE_ID, ConfigManager
-from tts_engine import Quota, TTSError, VoiceInfo
 
 KEY = (100, 1)  # (guild_id, user_id)
 
 
 # ===================================================================== fakes
-
-
-class FakeEngine:
-    def __init__(self):
-        self.cached: set[tuple[str, str]] = set()
-        self.synth_calls: list[tuple[str, str]] = []
-        self.fail_on: set[str] = set()
-        self.voices = [VoiceInfo("id-anna", "Anna", "cloned"), VoiceInfo("id-bob", "Bob")]
-
-    def is_cached(self, text, voice_id):
-        return (text, voice_id) in self.cached
-
-    async def synthesize(self, text, voice_id):
-        self.synth_calls.append((text, voice_id))
-        await asyncio.sleep(0)
-        if text in self.fail_on:
-            raise TTSError("boom", 500)
-        return f"{voice_id}:{text}".encode()
-
-    @property
-    def cached_voices(self):
-        return list(self.voices)
-
-    async def list_voices(self, force=False):
-        return list(self.voices)
-
-    async def resolve_voice(self, query):
-        q = query.casefold()
-        return next((v for v in self.voices if q in (v.voice_id, v.name.casefold())), None)
-
-    async def get_quota(self):
-        return Quota(used=1500, limit=10000, reset_unix=1700000000)
 
 
 class FakeVoiceClient:
@@ -367,7 +336,7 @@ async def test_coalesced_text_reaches_player(cm):
 # ============================================================ slash commands
 
 
-def make_interaction(*, guild_id=100, channel_id=10, user=None, voice_client=None):
+def make_interaction(*, guild_id=100, channel_id=10, user=None, voice_client=None, admin=False):
     interaction = MagicMock()
     state = {"done": False}
 
@@ -382,7 +351,12 @@ def make_interaction(*, guild_id=100, channel_id=10, user=None, voice_client=Non
     interaction.guild_id = guild_id
     interaction.channel_id = channel_id
     interaction.user = user or SimpleNamespace(id=5, display_name="Caller", voice=None)
+    interaction.permissions = SimpleNamespace(manage_guild=admin)
     return interaction
+
+
+def admin_interaction(**kw):
+    return make_interaction(admin=True, **kw)
 
 
 def replies(interaction) -> str:
@@ -412,7 +386,7 @@ def test_command_tree_structure(cm):
     b = TTSBot(cm, FakeEngine())
     tts = b.tree.get_command("tts")
     assert {c.name for c in tts.commands} == {
-        "join", "leave", "skip", "target", "voice", "emotion", "voices", "quota",
+        "join", "channel", "leave", "skip", "target", "voice", "emotion", "voices", "quota",
     }  # fmt: skip
     assert {c.name for c in tts.get_command("target").commands} == {"add", "remove", "list"}
 
@@ -423,7 +397,7 @@ def plain_bot(cm):
 
 
 async def test_target_add_with_voice(plain_bot, cm):
-    i = make_interaction()
+    i = admin_interaction()
     await command(plain_bot, "target", "add").callback(i, member(7, "Lena"), "anna")
     assert cm.is_target(7)
     assert cm.voice_for(7) == "id-anna"
@@ -431,7 +405,7 @@ async def test_target_add_with_voice(plain_bot, cm):
 
 
 async def test_target_add_unknown_voice_does_not_add(plain_bot, cm):
-    i = make_interaction()
+    i = admin_interaction()
     await command(plain_bot, "target", "add").callback(i, member(7), "nope")
     assert not cm.is_target(7)
     assert "No voice matches" in replies(i)
@@ -439,8 +413,8 @@ async def test_target_add_unknown_voice_does_not_add(plain_bot, cm):
 
 async def test_target_add_twice(plain_bot):
     add = command(plain_bot, "target", "add").callback
-    await add(make_interaction(), member(7), None)
-    i = make_interaction()
+    await add(admin_interaction(), member(7), None)
+    i = admin_interaction()
     await add(i, member(7), None)
     assert "Already reading" in replies(i)
 
@@ -454,19 +428,19 @@ async def test_target_remove_and_list(plain_bot, cm):
     assert "<@7> — Bob" in text
     assert "<@8> — default voice" in text
 
-    i = make_interaction()
+    i = admin_interaction()
     await command(plain_bot, "target", "remove").callback(i, member(7, "Lena"))
     assert not cm.is_target(7)
     assert "Stopped reading **Lena**" in replies(i)
 
-    i = make_interaction()
+    i = admin_interaction()
     await command(plain_bot, "target", "remove").callback(i, member(7, "Lena"))
     assert "is not a target" in replies(i)
 
 
 async def test_voice_command_updates_config(plain_bot, cm):
-    i = make_interaction()
-    await command(plain_bot, "voice").callback(i, member(7, "Lena"), "Bob")
+    i = admin_interaction()
+    await command(plain_bot, "voice").callback(i, "Bob", member(7, "Lena"))
     assert cm.voice_for(7) == "id-bob"
     assert cm.get_user(7).voice_name == "Bob"
     assert "now speaks with **Bob**" in replies(i)
@@ -476,21 +450,21 @@ async def test_voice_command_updates_config(plain_bot, cm):
     ("given", "stored"), [("cheerful", "[cheerful]"), ("[Whispers]", "[whispers]")]
 )
 async def test_emotion_command_sets_tag(plain_bot, cm, given, stored):
-    i = make_interaction()
-    await command(plain_bot, "emotion").callback(i, member(7), given)
+    i = admin_interaction()
+    await command(plain_bot, "emotion").callback(i, given, member(7))
     assert cm.get_user(7).emotion == stored
     assert stored in replies(i)
 
 
 async def test_emotion_command_clears_and_rejects_invalid(plain_bot, cm):
     cm.set_emotion(7, "sad")
-    i = make_interaction()
-    await command(plain_bot, "emotion").callback(i, member(7), "none")
+    i = admin_interaction()
+    await command(plain_bot, "emotion").callback(i, "none", member(7))
     assert cm.get_user(7).emotion is None
     assert "Cleared" in replies(i)
 
-    i = make_interaction()
-    await command(plain_bot, "emotion").callback(i, member(7), "<bad>")
+    i = admin_interaction()
+    await command(plain_bot, "emotion").callback(i, "<bad>", member(7))
     assert "Invalid audio tag" in replies(i)
 
 
@@ -505,7 +479,7 @@ async def test_voices_and_quota(plain_bot):
     await command(plain_bot, "voices").callback(i)
     assert "**Anna** (cloned) — `id-anna`" in replies(i)
 
-    i = make_interaction()
+    i = admin_interaction()
     await command(plain_bot, "quota").callback(i)
     assert "**8,500** of 10,000 characters left (85%)" in replies(i)
 
@@ -555,3 +529,133 @@ async def test_leave_cleans_up(plain_bot):
     assert 100 not in plain_bot.players
     assert 100 not in plain_bot.bound_channels
     assert "Left" in replies(i)
+
+
+# ================================================================ permissions
+
+
+@pytest.mark.parametrize(
+    ("path", "args"),
+    [
+        (("target", "add"), (member(7), None)),
+        (("target", "remove"), (member(1),)),
+        (("quota",), ()),
+    ],
+)
+async def test_admin_commands_refused_for_regular_members(plain_bot, cm, path, args):
+    cm.add_target(1)
+    i = make_interaction()
+    await command(plain_bot, *path).callback(i, *args)
+    assert "Only server admins" in replies(i)
+    assert cm.list_targets() == [("1", cm.get_user(1))]  # unchanged
+
+
+async def test_bot_owner_can_use_admin_commands(plain_bot, cm):
+    plain_bot.owner_ids = {5}
+    i = make_interaction()  # caller id 5, no Manage Server permission
+    await command(plain_bot, "target", "add").callback(i, member(7), None)
+    assert cm.is_target(7)
+
+
+@pytest.mark.parametrize(
+    "path", [("join",), ("channel",), ("leave",), ("skip",), ("voices",), ("target", "list")]
+)
+async def test_public_commands_have_no_admin_check(plain_bot, path):
+    i = make_interaction()
+    await command(plain_bot, *path).callback(i)
+    assert "Only server admins" not in replies(i)
+
+
+def caller(uid=5, name="Caller"):
+    return SimpleNamespace(id=uid, display_name=name, voice=None)
+
+
+async def test_target_can_change_own_voice_and_emotion(plain_bot, cm):
+    cm.add_target(5)
+    i = make_interaction(user=caller())
+    await command(plain_bot, "voice").callback(i, "Anna")  # user defaults to the caller
+    assert cm.voice_for(5) == "id-anna"
+    assert "**Caller** now speaks with **Anna**" in replies(i)
+
+    i = make_interaction(user=caller())
+    await command(plain_bot, "emotion").callback(i, "sad", caller())  # explicit self is fine
+    assert cm.get_user(5).emotion == "[sad]"
+
+
+async def test_non_target_cannot_change_own_settings(plain_bot, cm):
+    i = make_interaction(user=caller())
+    await command(plain_bot, "voice").callback(i, "Anna")
+    assert "Only users whose messages are read aloud" in replies(i)
+    i = make_interaction(user=caller())
+    await command(plain_bot, "emotion").callback(i, "sad")
+    assert cm.get_user(5).emotion is None
+
+
+async def test_target_cannot_change_other_users_settings(plain_bot, cm):
+    cm.add_target(5)
+    cm.add_target(7)
+    i = make_interaction(user=caller())
+    await command(plain_bot, "voice").callback(i, "Anna", member(7))
+    assert "another user's settings" in replies(i)
+    assert cm.voice_for(7) == DEFAULT_VOICE_ID
+    i = make_interaction(user=caller())
+    await command(plain_bot, "emotion").callback(i, "sad", member(7))
+    assert cm.get_user(7).emotion is None
+
+
+async def test_admin_can_change_non_target_settings(plain_bot, cm):
+    i = admin_interaction()
+    await command(plain_bot, "emotion").callback(i, "sad", member(9))
+    assert cm.get_user(9).emotion == "[sad]"
+
+
+async def test_replies_never_ping(plain_bot):
+    i = admin_interaction()
+    await command(plain_bot, "target", "add").callback(i, member(7, "@everyone"), None)
+    kwargs = i.response.send_message.call_args.kwargs
+    assert kwargs["allowed_mentions"].everyone is False
+    assert kwargs["allowed_mentions"].users is False
+
+
+# ============================================================ /tts channel
+
+
+async def test_channel_requires_join(plain_bot):
+    i = make_interaction()
+    await command(plain_bot, "channel").callback(i)
+    assert "Use `/tts join` first" in replies(i)
+    assert 100 not in plain_bot.bound_channels
+
+
+async def test_channel_restricts_reading_to_this_channel(bot):
+    vc = FakeVoiceClient(channel_id=555)
+    i = make_interaction(channel_id=20)
+    await command(bot, "channel").callback(i)
+    assert bot.bound_channels[100] == 20
+    assert "only** in <#20>" in replies(i)
+
+    await bot.on_message(make_message("old channel", channel_id=10, voice_client=vc))
+    await bot.on_message(make_message("vc chat", channel_id=555, voice_client=vc))
+    bot.coalescer.submit.assert_not_called()
+    await bot.on_message(make_message("here", channel_id=20, voice_client=vc))
+    bot.coalescer.submit.assert_called_once()
+
+
+async def test_join_resets_channel_only_mode(plain_bot):
+    plain_bot.bound_channels[100] = 10
+    plain_bot.channel_only.add(100)
+    vc = FakeVoiceClient()
+    channel = SimpleNamespace(id=555, name="General", connect=AsyncMock(return_value=vc))
+    user = SimpleNamespace(id=5, display_name="Caller", voice=SimpleNamespace(channel=channel))
+    await command(plain_bot, "join").callback(make_interaction(user=user, channel_id=30))
+    assert plain_bot.bound_channels[100] == 30
+    assert 100 not in plain_bot.channel_only
+
+
+async def test_leave_clears_channel_only_mode(plain_bot):
+    vc = FakeVoiceClient()
+    plain_bot.get_player(100).voice_client = vc
+    plain_bot.bound_channels[100] = 10
+    plain_bot.channel_only.add(100)
+    await command(plain_bot, "leave").callback(make_interaction(voice_client=vc))
+    assert 100 not in plain_bot.channel_only
