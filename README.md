@@ -32,7 +32,9 @@ uv sync
 
 1. Go to <https://discord.com/developers/applications>, click **New Application**, then open the **Bot** tab.
 2. Click **Reset Token** and copy the token. It goes in `.env` as `DISCORD_TOKEN`.
-3. On the same page, turn on **Message Content Intent**. The bot can't read messages without it.
+3. On the same page, turn on **Message Content Intent** and **Server Members Intent**. The bot can't read
+   messages without the first, and needs the second to see who is in a voice channel. It won't start if
+   either is off.
 4. Open **OAuth2 → URL Generator**:
    - Scopes: `bot`, `applications.commands`
    - Bot permissions: **View Channels**, **Send Messages**, **Embed Links**, **Connect**, **Speak**
@@ -131,6 +133,18 @@ In a server text channel, as an admin:
 `/tts join` must be run while **you** are in a voice channel. The bot joins it and reads target users' messages
 from that text channel and from the voice channel's built-in chat. The same target list applies to DMs.
 
+### Auto-join and auto-leave
+
+```
+/tts autojoin action:on user:@Friend
+```
+
+- **Auto-join:** when that user joins or switches voice channels, the bot comes along and reads the voice
+  channel's chat. It stays put while another target user is still in its current channel. A text channel
+  bound with `/tts join` or `/tts channel` stays bound when the bot is moved.
+- **Auto-leave:** when someone leaves the bot's channel and no target user remains in it, the bot
+  disconnects after `auto_leave_delay` seconds and clears its queue. This applies after `/tts join` too.
+
 ---
 
 ## Cheat sheet
@@ -147,10 +161,13 @@ from that text channel and from the voice channel's built-in chat. The same targ
 | `/tts target list` | everyone | Shows who is read aloud, with voice and emotion |
 | `/tts voice voice:<name>` | targets (for themselves) | Changes **your own** voice |
 | `/tts emotion emotion:<tag>` | targets (for themselves) | Sets **your own** default emotion (`none` clears it) |
+| `/tts autojoin action:on\|off` | targets (for themselves) | The bot follows **you** into voice channels (or stops) |
+| `/tts autojoin action:list` | everyone | Shows who the bot follows |
+| `/tts autojoin action:on\|off user:@x` | admins | Same for someone else; they must already be a target |
 | `/tts voice voice:<name> user:@x` | admins | Changes someone else's voice |
 | `/tts emotion emotion:<tag> user:@x` | admins | Changes someone else's emotion |
 | `/tts target add user:@x [voice]` | admins | Starts reading a user |
-| `/tts target remove user:@x` | admins | Stops reading a user |
+| `/tts target remove user:@x` | admins | Stops reading a user and turns their auto-join off |
 | `/tts quota` | admins | Shows remaining ElevenLabs characters |
 
 "Admins" means people with the **Manage Server** permission, or the bot owner.
@@ -201,6 +218,8 @@ Which tag wins: a tag you type, like `[whispers]`, beats an emoji, and an emoji 
 - Several quick messages in a row are merged into one sentence (about 1.2 s after your last message).
 - Links are read as "a link"; messages that are only a link, only an image, or only emoji are skipped.
 - Mentions are read as names; custom emoji are read by their name.
+- English and German chat shorthand is spoken in full (`idk` → "I don't know", `vllt` → "vielleicht"),
+  in servers and in DMs. Text inside `[tags]` is left as typed.
 - Very long messages are cut at about 180 characters, at a sentence or word boundary.
 - German and English (and switching between them) work automatically.
 
@@ -216,6 +235,10 @@ Created automatically on first run. The bot keeps it up to date when you use the
 | `model_id` | `eleven_v4_turbo` | ElevenLabs model |
 | `language_code` | `null` | Force a language (`"de"`, `"en"`); `null` = auto-detect |
 | `targets`, `users` | — | Managed with `/tts target …`, `/tts voice`, `/tts emotion` |
+| `auto_join_users` | `[]` | Managed with `/tts autojoin` |
+| `auto_leave_delay` | `5.0` | Seconds to wait before leaving a voice channel with no target user; `0` = immediately |
+| `expand_abbreviations` | `true` | Speak chat shorthand in full |
+| `custom_abbreviations` | `{}` | Add or replace entries; `""` disables a built-in one |
 | `max_chars` | `180` | Longer messages are truncated… |
 | `skip_overlong` | `false` | …or skipped entirely if `true` |
 | `cache_max_chars` | `50` | Messages shorter than this are cached in `cache/` |
@@ -227,6 +250,15 @@ Created automatically on first run. The bot keeps it up to date when you use the
 | `skip_hotkey` | `"<f9>"` | Global skip key for DMs (`""` disables it) |
 | `local_audio_device` | `null` | DM output device (index or name); `null` = system default |
 
+For example:
+
+```json
+"custom_abbreviations": { "mfg": "mit freundlichen Grüßen", "mb": "" }
+```
+
+The built-in list is `ABBREVIATIONS` in `sanitizer.py`. Some entries can misfire (`mb` as in megabytes is
+read as "my bad" when written with a space); disable the ones that bother you.
+
 Edits made by hand take effect after a restart. In `both` mode, slash-command changes also apply to DMs
 immediately.
 
@@ -236,6 +268,7 @@ immediately.
 |---|---|
 | Slash commands don't show up | Set `DISCORD_GUILD_ID` and restart, or wait for global sync. Make sure the invite included `applications.commands`. |
 | Bot joins but stays silent | Check that FFmpeg is on `PATH` (`ffmpeg -version`). Use `uv sync` so `davey` stays below 0.2: 0.2.x makes voice playback silent with discord.py 2.7.1. |
+| `PrivilegedIntentsRequired` at startup | Enable **Message Content Intent** and **Server Members Intent** (step 2). |
 | Bot ignores messages | **Message Content Intent** must be enabled; the user must be a target (`/tts target list`); write in the channel where `/tts join` was used. |
 | "TTS failed: out of credits" | Check `/tts quota` or your ElevenLabs plan. |
 | Plugin: "Bridge not reachable" | Start `main.py` in `local` or `both` mode; check the Bridge URL matches `bridge_port`. |

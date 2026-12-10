@@ -326,6 +326,8 @@ class DMBridge:
             skip_overlong=cfg.skip_overlong,
             custom_emoji_mode=cfg.custom_emoji_mode,
             allow_tag_only=cfg.allow_tag_only,
+            expand_abbreviations=cfg.expand_abbreviations,
+            custom_abbreviations=cfg.custom_abbreviations,
         )  # "//" silent messages, link-only, emoji-only etc. return None
         if result is None:
             return "ignored", "filtered"

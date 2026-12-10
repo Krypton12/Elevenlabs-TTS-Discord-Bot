@@ -11,6 +11,7 @@ Layout of ``config.json``::
       "users": {                                 # per-user preferences (kept even if untargeted)
         "123": {"voice_id": "...", "voice_name": "George", "emotion": "[cheerful]"}
       },
+      "auto_join_users": ["123"],                # targets the bot follows into voice
       "max_chars": 300, ...
     }
 """
@@ -74,12 +75,18 @@ class AppConfig:
     skip_hotkey: str = "<f9>"  # pynput GlobalHotKeys syntax; "" disables the hotkey
     # sounddevice output device for DM playback: index, name substring, or None = default.
     local_audio_device: int | str | None = None
+    auto_join_users: list[str] = field(default_factory=list)  # follow these into voice
+    auto_leave_delay: float = 5.0  # seconds without a target in voice before leaving; 0 = now
+    expand_abbreviations: bool = True  # "idk" -> "I don't know"
+    # Extra or replacement entries for the built-in list; "" disables a built-in one.
+    custom_abbreviations: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AppConfig:
-        known = {f.name for f in fields(cls)} - {"users", "targets"}
+        known = {f.name for f in fields(cls)} - {"users", "targets", "auto_join_users"}
         cfg = cls(**{k: v for k, v in data.items() if k in known})
         cfg.targets = [str(t) for t in data.get("targets", [])]
+        cfg.auto_join_users = [str(u) for u in data.get("auto_join_users") or []]
         cfg.users = {
             str(uid): UserSettings.from_dict(s)
             for uid, s in (data.get("users") or {}).items()
@@ -155,12 +162,36 @@ class ConfigManager:
             return added
 
     def remove_target(self, user_id: int | str) -> bool:
-        """Stop reading a user. Their voice/emotion preferences are kept."""
+        """Stop reading a user and following them. Voice/emotion preferences are kept."""
         uid = str(user_id)
         with self._lock:
             if uid not in self.config.targets:
                 return False
             self.config.targets.remove(uid)
+            if uid in self.config.auto_join_users:
+                self.config.auto_join_users.remove(uid)
+            self.save()
+            return True
+
+    # ------------------------------------------------------------ auto-join
+    def is_auto_join(self, user_id: int | str) -> bool:
+        with self._lock:
+            return str(user_id) in self.config.auto_join_users
+
+    def list_auto_join(self) -> list[str]:
+        with self._lock:
+            return list(self.config.auto_join_users)
+
+    def set_auto_join(self, user_id: int | str, enabled: bool) -> bool:
+        """Turn auto-join on or off for a user. Returns False if nothing changed."""
+        uid = str(user_id)
+        with self._lock:
+            if (uid in self.config.auto_join_users) == enabled:
+                return False
+            if enabled:
+                self.config.auto_join_users.append(uid)
+            else:
+                self.config.auto_join_users.remove(uid)
             self.save()
             return True
 

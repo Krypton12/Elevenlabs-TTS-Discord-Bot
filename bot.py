@@ -7,9 +7,12 @@ Flow for each guild message::
       -> GuildPlayer.enqueue (starts ElevenLabs synthesis immediately)
       -> worker plays clips one after another via FFmpeg
 
+Voice state changes drive auto-join (follow ``auto_join_users`` into voice) and
+auto-leave (disconnect once no target user is left in the channel).
+
 Requirements: ``discord.py[voice]`` + ``davey`` (DAVE E2EE, avoids close code 4017),
-FFmpeg on PATH, and the privileged *Message Content* intent enabled in the
-Discord Developer Portal.
+FFmpeg on PATH, and the privileged *Message Content* and *Server Members* intents
+enabled in the Discord Developer Portal.
 """
 
 from __future__ import annotations
@@ -20,9 +23,10 @@ import io
 import logging
 import os
 import time
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import discord
 from discord import app_commands
@@ -210,6 +214,8 @@ class TTSBot(discord.Client):
     ) -> None:
         intents = discord.Intents.default()
         intents.message_content = True  # privileged: enable in the Developer Portal
+        intents.members = True  # privileged too; keeps `channel.members` accurate
+        intents.voice_states = True
         super().__init__(intents=intents)
         self.cm = config
         self.engine = engine
@@ -225,6 +231,9 @@ class TTSBot(discord.Client):
         self.channel_only: set[int] = set()
         self._last_error_notice: dict[int, float] = {}
         self._background: set[asyncio.Task[Any]] = set()
+        # Serializes connect/move/disconnect per guild.
+        self._voice_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._leave_timers: dict[int, asyncio.Task[None]] = {}
         cfg = config.config
         self.coalescer = MessageCoalescer(
             self._on_coalesced,
@@ -292,6 +301,7 @@ class TTSBot(discord.Client):
         return player
 
     async def cleanup_guild(self, guild_id: int) -> None:
+        self.cancel_auto_leave(guild_id)
         self.coalescer.cancel_guild(guild_id)
         self.bound_channels.pop(guild_id, None)
         self.channel_only.discard(guild_id)
@@ -349,6 +359,8 @@ class TTSBot(discord.Client):
             skip_overlong=cfg.skip_overlong,
             custom_emoji_mode=cfg.custom_emoji_mode,
             allow_tag_only=cfg.allow_tag_only,
+            expand_abbreviations=cfg.expand_abbreviations,
+            custom_abbreviations=cfg.custom_abbreviations,
         )  # "//" silent messages, link-only, emoji-only etc. return None
         if result is None:
             return
@@ -364,9 +376,105 @@ class TTSBot(discord.Client):
     async def on_voice_state_update(
         self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
     ) -> None:
-        if self.user is not None and member.id == self.user.id and after.channel is None:
-            log.info("Disconnected from voice in guild %s", member.guild.id)
-            await self.cleanup_guild(member.guild.id)
+        if self.user is not None and member.id == self.user.id:
+            await self._on_own_voice_state(member.guild, before, after)
+            return
+        if member.bot or before.channel == after.channel:  # mute/deafen/stream toggles
+            return
+        guild = member.guild
+        async with self._voice_locks[guild.id]:
+            if after.channel is not None and self.cm.is_target(member.id):
+                if self.cm.is_auto_join(member.id):
+                    await self._follow(member, after.channel)
+                current = voice_channel(guild)
+                if current is not None and current.id == after.channel.id:
+                    self.cancel_auto_leave(guild.id)
+            current = voice_channel(guild)
+            if current and before.channel is not None and before.channel.id == current.id:
+                self.check_auto_leave(guild)
+
+    async def _on_own_voice_state(self, guild: Any, before: Any, after: Any) -> None:
+        if after.channel is None:
+            async with self._voice_locks[guild.id]:
+                vc = guild.voice_client
+                if vc is not None and vc.is_connected():
+                    return  # late event: we have already reconnected
+                log.info("Disconnected from voice in guild %s", guild.id)
+                await self.cleanup_guild(guild.id)
+        elif before.channel is not None and before.channel != after.channel:
+            self._rebind_voice_chat(guild.id, before.channel.id, after.channel.id)
+
+    # ------------------------------------------------- auto-join / auto-leave
+    def _rebind_voice_chat(self, guild_id: int, old_id: int, new_id: int) -> None:
+        """Move the binding along if it pointed at the old voice channel's chat.
+
+        A regular text channel (``/tts join``) or a ``/tts channel`` pin stays put.
+        """
+        if guild_id not in self.channel_only and self.bound_channels.get(guild_id) == old_id:
+            self.bound_channels[guild_id] = new_id
+
+    def _has_targets(self, channel: Any) -> bool:
+        return any(not m.bot and self.cm.is_target(m.id) for m in channel.members)
+
+    async def _follow(self, member: Any, channel: Any) -> None:
+        """Connect or move to an auto-join user. Caller holds the guild's voice lock."""
+        # While waiting for the lock the user may have moved on; a later event handles that.
+        current = getattr(member.voice, "channel", None)
+        if current is None or current.id != channel.id:
+            return
+        guild = member.guild
+        vc = guild.voice_client
+        try:
+            if vc is not None and vc.is_connected():
+                old = vc.channel
+                if old.id != channel.id:
+                    if self._has_targets(old):
+                        return  # don't abandon a target who is still being read
+                    await vc.move_to(channel)
+                    if vc.channel.id != channel.id:  # move_to only logs its timeouts
+                        log.warning("Guild %s: could not move to %s", guild.id, channel.id)
+                        return
+                    self._rebind_voice_chat(guild.id, old.id, channel.id)
+            else:
+                if vc is not None:  # stale client would make connect() fail
+                    await vc.disconnect(force=True)
+                vc = await channel.connect(self_deaf=True, timeout=20.0)
+                self.bound_channels[guild.id] = channel.id
+                self.channel_only.discard(guild.id)
+        except (discord.DiscordException, TimeoutError) as exc:
+            log.warning("Guild %s: auto-join failed: %s", guild.id, exc)
+            return
+        self.get_player(guild.id).voice_client = vc
+        self.bound_channels.setdefault(guild.id, channel.id)
+
+    def check_auto_leave(self, guild: Any) -> None:
+        """Start the leave timer if no target user is in the bot's voice channel."""
+        vc = guild.voice_client
+        channel = voice_channel(guild)
+        if vc is None or not vc.is_connected() or channel is None or self._has_targets(channel):
+            return
+        if guild.id not in self._leave_timers:
+            self._leave_timers[guild.id] = asyncio.create_task(self._auto_leave(guild))
+
+    def cancel_auto_leave(self, guild_id: int) -> None:
+        task = self._leave_timers.pop(guild_id, None)
+        if task is not None:
+            task.cancel()
+
+    async def _auto_leave(self, guild: Any) -> None:
+        await asyncio.sleep(max(0.0, self.cm.config.auto_leave_delay))
+        async with self._voice_locks[guild.id]:
+            # Unregister first so cleanup_guild() doesn't cancel this very task.
+            self._leave_timers.pop(guild.id, None)
+            vc = guild.voice_client
+            if vc is None or not vc.is_connected() or self._has_targets(vc.channel):
+                return
+            log.info("Guild %s: no target users left in voice, leaving", guild.id)
+            try:
+                await self.cleanup_guild(guild.id)
+                await vc.disconnect(force=False)
+            except Exception:
+                log.exception("Guild %s: auto-leave failed", guild.id)
 
     async def _on_app_command_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
@@ -374,6 +482,11 @@ class TTSBot(discord.Client):
         log.exception("Slash command failed", exc_info=error)
         original = getattr(error, "original", error)
         await reply(interaction, f"❌ Something went wrong: {original}")
+
+
+def voice_channel(guild: Any) -> Any:
+    """The voice channel the bot is in, or None."""
+    return getattr(guild.voice_client, "channel", None)
 
 
 def mention_names(message: Any) -> dict[str, str]:
@@ -457,7 +570,7 @@ def build_tts_group(bot: TTSBot) -> app_commands.Group:
     ) -> Any:
         """Whose settings to change, or None (after replying) if not allowed.
 
-        Targets may change their own voice/emotion; anything else needs admin.
+        Targets may change their own voice/emotion/auto-join; anything else needs admin.
         """
         subject = user or interaction.user
         if bot.is_admin(interaction):
@@ -466,7 +579,11 @@ def build_tts_group(bot: TTSBot) -> app_commands.Group:
             await reply(interaction, "🔒 Only server admins can change another user's settings.")
             return None
         if not bot.cm.is_target(subject.id):
-            await reply(interaction, "🔒 Only users whose messages are read aloud can do that.")
+            await reply(
+                interaction,
+                "🔒 Only users whose messages are read aloud can do that. "
+                "Ask an admin to add you with `/tts target add`.",
+            )
             return None
         return subject
 
@@ -489,21 +606,23 @@ def build_tts_group(bot: TTSBot) -> app_commands.Group:
             await reply(interaction, "❌ Join a voice channel first.")
             return
         await interaction.response.defer(thinking=True)
-        vc = interaction.guild.voice_client
-        try:
-            if vc is not None and vc.is_connected():
-                if vc.channel.id != channel.id:
-                    await vc.move_to(channel)
-            else:
-                vc = await channel.connect(self_deaf=True, timeout=20.0)
-        except (discord.ClientException, TimeoutError) as exc:
-            await reply(interaction, f"❌ Could not connect: {exc}")
-            return
+        guild_id = interaction.guild.id
+        async with bot._voice_locks[guild_id]:
+            vc = interaction.guild.voice_client
+            try:
+                if vc is not None and vc.is_connected():
+                    if vc.channel.id != channel.id:
+                        await vc.move_to(channel)
+                else:
+                    vc = await channel.connect(self_deaf=True, timeout=20.0)
+            except (discord.ClientException, TimeoutError) as exc:
+                await reply(interaction, f"❌ Could not connect: {exc}")
+                return
 
-        player = bot.get_player(interaction.guild.id)
-        player.voice_client = vc
-        bot.bound_channels[interaction.guild.id] = interaction.channel_id
-        bot.channel_only.discard(interaction.guild.id)
+            bot.cancel_auto_leave(guild_id)
+            bot.get_player(guild_id).voice_client = vc
+            bot.bound_channels[guild_id] = interaction.channel_id
+            bot.channel_only.discard(guild_id)
         n = len(bot.cm.config.targets)
         await reply(
             interaction,
@@ -531,12 +650,19 @@ def build_tts_group(bot: TTSBot) -> app_commands.Group:
     @tts.command(name="leave", description="Stop reading, clear the queue and disconnect")
     async def leave(interaction: discord.Interaction) -> None:
         guild = interaction.guild
-        vc = guild.voice_client if guild else None
-        if guild is None or vc is None:
+        if guild is None:
             await reply(interaction, "I'm not in a voice channel.")
             return
-        await bot.cleanup_guild(guild.id)
-        await vc.disconnect(force=False)
+        lock = bot._voice_locks[guild.id]
+        if lock.locked():  # an auto-join may take longer than the 3 s reply window
+            await interaction.response.defer()
+        async with lock:
+            vc = guild.voice_client
+            if vc is None:
+                await reply(interaction, "I'm not in a voice channel.")
+                return
+            await bot.cleanup_guild(guild.id)
+            await vc.disconnect(force=False)
         await reply(interaction, "👋 Left the voice channel.", ephemeral=False)
 
     @tts.command(name="skip", description="Stop the current message and play the next one")
@@ -577,10 +703,14 @@ def build_tts_group(bot: TTSBot) -> app_commands.Group:
         if not bot.is_admin(interaction):
             await reply(interaction, ADMIN_ONLY)
             return
-        if bot.cm.remove_target(user.id):
-            await reply(interaction, f"✅ Stopped reading **{display(user)}**.", ephemeral=False)
-        else:
+        if not bot.cm.remove_target(user.id):
             await reply(interaction, f"**{display(user)}** is not a target.")
+            return
+        guild = interaction.guild
+        channel = voice_channel(guild) if guild else None
+        if channel is not None and any(m.id == user.id for m in channel.members):
+            bot.check_auto_leave(guild)
+        await reply(interaction, f"✅ Stopped reading **{display(user)}**.", ephemeral=False)
 
     @target.command(name="list", description="Show whose messages are read aloud")
     async def target_list(interaction: discord.Interaction) -> None:
@@ -637,6 +767,45 @@ def build_tts_group(bot: TTSBot) -> app_commands.Group:
             msg = f"🎭 Default emotion for **{display(user)}** is now `{tag}`."
         else:
             msg = f"🎭 Cleared the default emotion for **{display(user)}**."
+        await reply(interaction, msg, ephemeral=False)
+
+    # -------------------------------------------------------------- auto-join
+    @tts.command(name="autojoin", description="Follow a target user into voice channels")
+    @app_commands.describe(
+        action="on, off, or list who is followed", user="Who to follow (default: you)"
+    )
+    async def autojoin_cmd(
+        interaction: discord.Interaction,
+        action: Literal["on", "off", "list"],
+        user: discord.User | None = None,
+    ) -> None:
+        if action == "list":
+            lines = [f"• <@{uid}>" for uid in bot.cm.list_auto_join()]
+            if not lines:
+                await reply(interaction, "Auto-join is off for everyone.")
+                return
+            embed = discord.Embed(title="TTS auto-join", description="\n".join(lines)[:4000])
+            await reply(interaction, embed=embed)
+            return
+        user = await settings_target_or_reply(interaction, user)
+        if user is None:
+            return
+        enable = action == "on"
+        if enable and not bot.cm.is_target(user.id):
+            await reply(
+                interaction,
+                f"❌ **{display(user)}** isn't read aloud yet. "
+                "Add them with `/tts target add` first.",
+            )
+            return
+        bot.cm.set_auto_join(user.id, enable)
+        if enable:
+            msg = (
+                f"🧲 Auto-join is **on** for **{display(user)}**. "
+                "I'll follow the next time they join or switch voice channels."
+            )
+        else:
+            msg = f"🧲 Auto-join is **off** for **{display(user)}**."
         await reply(interaction, msg, ephemeral=False)
 
     # ------------------------------------------------------------ info cmds

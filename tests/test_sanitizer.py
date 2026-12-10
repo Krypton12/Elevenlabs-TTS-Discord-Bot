@@ -1,6 +1,7 @@
 import pytest
 
 from sanitizer import (
+    ABBREVIATIONS,
     apply_default_emotion,
     clean_discord_markup,
     extract_edge_cue,
@@ -171,7 +172,7 @@ def test_custom_emoji(mode, expected):
 
 
 def test_animated_custom_emoji():
-    assert text_of("gg <a:party:42>") == "gg party"
+    assert text_of("yo <a:party:42>") == "yo party"
 
 
 def test_timestamp_and_slash_command():
@@ -317,3 +318,69 @@ def test_normalize_for_cache(a, b, same):
 @pytest.mark.parametrize("word", ["banana", "Mississippi", "Kaffee", "aaa"])
 def test_normalize_for_cache_leaves_normal_words(word):
     assert normalize_for_cache(word) == word.casefold()
+
+
+# ---------------------------------------------------------------- abbreviations
+
+
+@pytest.mark.parametrize(("short", "spoken"), sorted(ABBREVIATIONS.items()))
+def test_every_builtin_abbreviation_expands(short, spoken):
+    assert text_of(f"x {short} y") == f"x {spoken} y"
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("ngl that was wp", "not gonna lie that was well played"),
+        ("kp, vllt später", "keinen Plan, vielleicht später"),
+        ("NGL Idk TBH", "not gonna lie I don't know to be honest"),
+        ("brb!", "be right back!"),
+        ("(afk)", "(away from keyboard)"),
+        ("g2g 😂", "[laughs] got to go"),
+    ],
+)
+def test_abbreviations_in_sentences(content, expected):
+    assert text_of(content) == expected
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "im Haus am See, die mom",
+        "i u r k",
+        "party fry kappa Ägypten",  # contain "ty", "fr", "ka", "gy"
+        "übg ngl_x 5mb",  # umlauts, underscores and digits are part of a word
+    ],
+)
+def test_abbreviations_leave_other_words_alone(content):
+    assert text_of(content) == content
+
+
+def test_audio_tags_are_not_expanded():
+    assert text_of("[fr] fr [ty so much] ok") == "[fr] for real [ty so much] ok"
+    assert text_of("hi", default_emotion="[jk]") == "[jk] hi"
+
+
+def test_links_and_mentioned_names_are_not_expanded():
+    assert text_of("see https://x.com/idk?ty=1 pls") == "see a link please"
+    assert text_of("<@1> ty", names={"1": "Ty"}) == "Ty thanks"
+
+
+def test_custom_abbreviations_override_add_and_disable():
+    custom = {"GG": "great game", "mb": "", "mfg": "mit freundlichen Grüßen", "nt": None}
+    assert text_of("gg mb mfg nt", custom_abbreviations=custom) == (
+        "great game mb mit freundlichen Grüßen nt"
+    )
+
+
+def test_expansion_can_be_turned_off():
+    assert text_of("idk gg", expand_abbreviations=False) == "idk gg"
+
+
+def test_expanded_text_respects_max_chars():
+    result = sanitize("idk " * 20, max_chars=40)
+    assert result is not None
+    assert result.truncated
+    assert len(result.text) <= 40
+    assert result.text.startswith("I don't know")
+    assert sanitize("idk idk", max_chars=10, skip_overlong=True) is None

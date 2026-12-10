@@ -387,6 +387,7 @@ def test_command_tree_structure(cm):
     tts = b.tree.get_command("tts")
     assert {c.name for c in tts.commands} == {
         "join", "channel", "leave", "skip", "target", "voice", "emotion", "voices", "quota",
+        "autojoin",
     }  # fmt: skip
     assert {c.name for c in tts.get_command("target").commands} == {"add", "remove", "list"}
 
@@ -659,3 +660,314 @@ async def test_leave_clears_channel_only_mode(plain_bot):
     plain_bot.channel_only.add(100)
     await command(plain_bot, "leave").callback(make_interaction(voice_client=vc))
     assert 100 not in plain_bot.channel_only
+
+
+# ================================================== auto-join / auto-leave
+
+
+class VoiceChannel:
+    def __init__(self, guild, channel_id):
+        self.guild = guild
+        self.id = channel_id
+        self.name = f"vc{channel_id}"
+        self.members: list = []
+        self.connect = AsyncMock(side_effect=self._connect)
+
+    async def _connect(self, **_):
+        await asyncio.sleep(0)
+        vc = FakeVoiceClient()
+        vc.channel = self
+
+        async def move_to(channel):
+            await asyncio.sleep(0)
+            vc.channel = channel
+
+        async def disconnect(**_):
+            vc.connected = False
+            self.guild.voice_client = None
+
+        vc.move_to = AsyncMock(side_effect=move_to)
+        vc.disconnect = AsyncMock(side_effect=disconnect)
+        self.guild.voice_client = vc
+        return vc
+
+
+class Guild:
+    def __init__(self):
+        self.id = 100
+        self.voice_client = None
+        self.a = VoiceChannel(self, 501)
+        self.b = VoiceChannel(self, 502)
+
+    def member(self, uid, *, is_bot=False):
+        return SimpleNamespace(
+            id=uid, bot=is_bot, guild=self, display_name=f"user{uid}", voice=None
+        )
+
+
+def place(member, channel):
+    """Update fake voice state like discord.py does; returns (before, after)."""
+    old = member.voice.channel if member.voice else None
+    if old is not None and old is not channel:
+        old.members.remove(member)
+    if channel is not None and old is not channel:
+        channel.members.append(member)
+    member.voice = SimpleNamespace(channel=channel) if channel else None
+    return SimpleNamespace(channel=old), SimpleNamespace(channel=channel)
+
+
+async def move(bot, member, channel):
+    await bot.on_voice_state_update(member, *place(member, channel))
+
+
+@pytest.fixture
+async def voice_bot(cm):
+    """Users 1 and 2 are targets with auto-join; user 3 is a target without it."""
+    for uid in (1, 2, 3):
+        cm.add_target(uid)
+    cm.set_auto_join(1, True)
+    cm.set_auto_join(2, True)
+    cm.config.auto_leave_delay = 0.05
+    b = TTSBot(cm, FakeEngine())
+    yield b
+    for guild_id in list(b._leave_timers):
+        b.cancel_auto_leave(guild_id)
+    for player in list(b.players.values()):
+        await player.close()
+
+
+def test_required_intents_enabled(plain_bot):
+    assert plain_bot.intents.members
+    assert plain_bot.intents.voice_states
+
+
+async def test_auto_join_connects_and_binds_voice_chat(voice_bot):
+    guild = Guild()
+    await move(voice_bot, guild.member(1), guild.a)
+    guild.a.connect.assert_awaited_once_with(self_deaf=True, timeout=20.0)
+    assert voice_bot.bound_channels[100] == guild.a.id
+    assert voice_bot.players[100].voice_client is guild.voice_client
+
+
+@pytest.mark.parametrize(("uid", "is_bot"), [(3, False), (9, False), (1, True)])
+async def test_no_auto_join_for_others(voice_bot, uid, is_bot):
+    guild = Guild()
+    await move(voice_bot, guild.member(uid, is_bot=is_bot), guild.a)
+    guild.a.connect.assert_not_awaited()
+
+
+async def test_auto_join_requires_target_status(voice_bot, cm):
+    cm.config.targets.remove("1")  # e.g. hand-edited config
+    guild = Guild()
+    await move(voice_bot, guild.member(1), guild.a)
+    guild.a.connect.assert_not_awaited()
+
+
+async def test_mute_toggle_is_ignored(voice_bot):
+    guild = Guild()
+    user = guild.member(1)
+    place(user, guild.a)
+    await move(voice_bot, user, guild.a)  # same channel before and after
+    guild.a.connect.assert_not_awaited()
+
+
+async def test_auto_follow_moves_and_rebinds(voice_bot):
+    guild = Guild()
+    user = guild.member(1)
+    await move(voice_bot, user, guild.a)
+    await move(voice_bot, user, guild.b)
+    guild.voice_client.move_to.assert_awaited_once_with(guild.b)
+    assert voice_bot.bound_channels[100] == guild.b.id
+    assert 100 not in voice_bot._leave_timers
+
+
+async def test_auto_follow_keeps_text_channel_binding(voice_bot):
+    guild = Guild()
+    user = guild.member(1)
+    await move(voice_bot, user, guild.a)
+    voice_bot.bound_channels[100] = 10  # as after /tts join in a text channel
+    await move(voice_bot, user, guild.b)
+    assert guild.voice_client.channel is guild.b
+    assert voice_bot.bound_channels[100] == 10
+
+
+async def test_stays_while_another_target_is_present(voice_bot):
+    guild = Guild()
+    first, second = guild.member(1), guild.member(3)
+    await move(voice_bot, first, guild.a)
+    await move(voice_bot, second, guild.a)
+    await move(voice_bot, first, guild.b)
+    guild.voice_client.move_to.assert_not_awaited()
+    assert voice_bot.bound_channels[100] == guild.a.id
+    assert 100 not in voice_bot._leave_timers
+
+
+async def test_fast_channel_switch_ends_in_latest_channel(voice_bot):
+    guild = Guild()
+    user = guild.member(1)
+    to_a = place(user, guild.a)
+    to_b = place(user, guild.b)  # switched again before the first event was handled
+    await asyncio.gather(
+        voice_bot.on_voice_state_update(user, *to_a),
+        voice_bot.on_voice_state_update(user, *to_b),
+    )
+    guild.a.connect.assert_not_awaited()
+    guild.b.connect.assert_awaited_once()
+
+
+async def test_simultaneous_joins_connect_once(voice_bot):
+    guild = Guild()
+    first, second = guild.member(1), guild.member(2)
+    await asyncio.gather(move(voice_bot, first, guild.a), move(voice_bot, second, guild.a))
+    guild.a.connect.assert_awaited_once()
+
+
+async def test_auto_leave_after_delay_and_cleanup(voice_bot):
+    guild = Guild()
+    user, bystander = guild.member(1), guild.member(9)
+    await move(voice_bot, user, guild.a)
+    await move(voice_bot, bystander, guild.a)
+    vc = guild.voice_client
+    voice_bot.coalescer.submit((100, 1), "pending", "v")
+    await move(voice_bot, user, None)
+    vc.disconnect.assert_not_awaited()  # still within the delay
+    await asyncio.sleep(0.12)
+    vc.disconnect.assert_awaited_once()
+    assert 100 not in voice_bot.players
+    assert 100 not in voice_bot.bound_channels
+    assert not voice_bot.coalescer.has_pending((100, 1))
+
+
+async def test_auto_leave_with_zero_delay(voice_bot, cm):
+    cm.config.auto_leave_delay = 0
+    guild = Guild()
+    user = guild.member(1)
+    await move(voice_bot, user, guild.a)
+    vc = guild.voice_client
+    await move(voice_bot, user, None)
+    await settle()
+    vc.disconnect.assert_awaited_once()
+
+
+async def test_rejoin_cancels_auto_leave(voice_bot):
+    guild = Guild()
+    user = guild.member(3)  # a target without auto-join cancels it too
+    first = guild.member(1)
+    await move(voice_bot, first, guild.a)
+    await move(voice_bot, first, None)
+    assert 100 in voice_bot._leave_timers
+    await move(voice_bot, user, guild.a)
+    assert 100 not in voice_bot._leave_timers
+    await asyncio.sleep(0.12)
+    guild.voice_client.disconnect.assert_not_awaited()
+
+
+async def test_auto_leave_rechecks_members_before_disconnecting(voice_bot):
+    guild = Guild()
+    user = guild.member(1)
+    await move(voice_bot, user, guild.a)
+    await move(voice_bot, user, None)
+    place(user, guild.a)  # back again, but no event was handled
+    await asyncio.sleep(0.12)
+    guild.voice_client.disconnect.assert_not_awaited()
+
+
+async def test_late_disconnect_event_keeps_new_connection(voice_bot):
+    guild = Guild()
+    await move(voice_bot, guild.member(1), guild.a)
+    me = SimpleNamespace(id=999, guild=guild)
+    voice_bot._connection.user = me
+    await voice_bot.on_voice_state_update(
+        me, SimpleNamespace(channel=guild.b), SimpleNamespace(channel=None)
+    )
+    assert 100 in voice_bot.players
+
+
+@pytest.mark.parametrize("others", [(), (3,)])
+async def test_target_remove_triggers_leave(voice_bot, others):
+    guild = Guild()
+    user = guild.member(1)
+    await move(voice_bot, user, guild.a)
+    for uid in others:
+        await move(voice_bot, guild.member(uid), guild.a)
+    vc = guild.voice_client
+    i = admin_interaction()
+    i.guild = guild
+    await command(voice_bot, "target", "remove").callback(i, user)
+    assert not voice_bot.cm.is_auto_join(1)
+    await asyncio.sleep(0.12)
+    assert vc.disconnect.await_count == (0 if others else 1)
+
+
+async def test_target_remove_of_absent_user_does_not_leave(voice_bot):
+    guild = Guild()
+    await move(voice_bot, guild.member(1), guild.a)
+    voice_bot.cm.remove_target(1)  # nobody readable left, but user 2 is not in the channel
+    i = admin_interaction()
+    i.guild = guild
+    await command(voice_bot, "target", "remove").callback(i, member(2))
+    assert 100 not in voice_bot._leave_timers
+
+
+# ============================================================ /tts autojoin
+
+
+async def autojoin(bot, interaction, action, user=None):
+    await command(bot, "autojoin").callback(interaction, action, user)
+    return replies(interaction)
+
+
+async def test_target_toggles_own_auto_join(plain_bot, cm):
+    cm.add_target(5)
+    assert "**on**" in await autojoin(plain_bot, make_interaction(user=caller()), "on")
+    assert cm.is_auto_join(5)
+    assert "**off**" in await autojoin(plain_bot, make_interaction(user=caller()), "off")
+    assert not cm.is_auto_join(5)
+
+
+async def test_auto_join_for_others_needs_admin_or_owner(plain_bot, cm):
+    cm.add_target(5)
+    cm.add_target(7)
+    text = await autojoin(plain_bot, make_interaction(user=caller()), "on", member(7))
+    assert "Only server admins" in text
+    assert not cm.is_auto_join(7)
+
+    await autojoin(plain_bot, admin_interaction(), "on", member(7))
+    assert cm.is_auto_join(7)
+
+    plain_bot.owner_ids = {5}
+    await autojoin(plain_bot, make_interaction(user=caller()), "off", member(7))
+    assert not cm.is_auto_join(7)
+
+
+@pytest.mark.parametrize("admin", [True, False])
+async def test_auto_join_rejects_non_target_with_hint(plain_bot, cm, admin):
+    i = make_interaction(user=caller(), admin=admin)
+    assert "/tts target add" in await autojoin(plain_bot, i, "on")
+    assert not cm.is_auto_join(5)
+    assert not cm.is_target(5)
+
+
+async def test_auto_join_list_is_public(plain_bot, cm):
+    assert "off for everyone" in await autojoin(plain_bot, make_interaction(), "list")
+    cm.add_target(7)
+    cm.set_auto_join(7, True)
+    assert "<@7>" in await autojoin(plain_bot, make_interaction(), "list")
+
+
+def test_auto_join_persists_and_follows_target_removal(cm):
+    cm.add_target(7)
+    assert cm.set_auto_join(7, True)
+    assert not cm.set_auto_join("7", True)
+    assert ConfigManager(cm.path).list_auto_join() == ["7"]
+    cm.remove_target(7)
+    assert ConfigManager(cm.path).list_auto_join() == []
+
+
+async def test_abbreviation_settings_reach_the_bot(bot, cm):
+    cm.config.custom_abbreviations = {"idk": "dunno"}
+    await bot.on_message(make_message("idk btw"))
+    assert bot.coalescer.submit.call_args.args[1] == "dunno by the way"
+    cm.config.expand_abbreviations = False
+    await bot.on_message(make_message("idk btw"))
+    assert bot.coalescer.submit.call_args.args[1] == "idk btw"

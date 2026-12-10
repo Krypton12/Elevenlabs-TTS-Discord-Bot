@@ -6,8 +6,9 @@ Pipeline (see :func:`sanitize`):
 2. URLs            -> "a link"; link/attachment-only messages are dropped
 3. Emoji / emoticon cues at the start or end -> ElevenLabs audio tag (e.g. 😂 -> [laughs]),
    unless the user already typed an explicit ``[tag]``. All raw emoji are stripped.
-4. Length limit    -> truncate cleanly at a sentence/word boundary (or drop)
-5. Default emotion -> prepended only if the message still has no tag at all
+4. Chat shorthand  -> spoken words ("idk" -> "I don't know"), never inside ``[tags]``
+5. Length limit    -> truncate cleanly at a sentence/word boundary (or drop)
+6. Default emotion -> prepended only if the message still has no tag at all
 
 Tag precedence: explicit ``[tag]`` > emoji cue > per-user default emotion.
 
@@ -19,7 +20,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -232,6 +233,68 @@ def strip_emoji(text: str) -> str:
     return EMOJI_RE.sub(" ", text)
 
 
+# --------------------------------------------------------------- abbreviations
+
+# English and German chat shorthand -> what should be spoken. Keys are lowercase.
+# Deliberately absent: anything that is also a normal word in either language
+# ("im", "mom", "am", "die") and single letters.
+ABBREVIATIONS: dict[str, str] = {
+    # English
+    "ngl": "not gonna lie", "tbh": "to be honest", "idk": "I don't know",
+    "idc": "I don't care", "imo": "in my opinion", "imho": "in my opinion",
+    "btw": "by the way", "brb": "be right back", "afk": "away from keyboard",
+    "omw": "on my way", "nvm": "never mind", "rn": "right now", "fr": "for real",
+    "irl": "in real life", "fyi": "for your information", "tysm": "thank you so much",
+    "ty": "thanks", "thx": "thanks", "np": "no problem", "mb": "my bad",
+    "nt": "nice try", "wp": "well played", "gg": "good game", "gtg": "got to go",
+    "g2g": "got to go", "wbu": "what about you", "hbu": "how about you",
+    "wyd": "what are you doing", "wdym": "what do you mean", "lmk": "let me know",
+    "smh": "shaking my head", "ikr": "I know right", "bc": "because", "cuz": "because",
+    "pls": "please", "plz": "please", "sry": "sorry", "tmr": "tomorrow",
+    "tmrw": "tomorrow", "vc": "voice chat", "asap": "as soon as possible",
+    "tbf": "to be fair", "ig": "I guess", "jk": "just kidding", "omg": "oh my god",
+    "wtf": "what the heck",
+    # German
+    "kp": "keinen Plan", "ka": "keine Ahnung", "vlt": "vielleicht", "vllt": "vielleicht",
+    "eig": "eigentlich", "jz": "jetzt", "jzt": "jetzt", "bd": "bis dann", "bg": "bis gleich",
+    "bzw": "beziehungsweise", "zb": "zum Beispiel", "usw": "und so weiter",
+    "evtl": "eventuell", "iwie": "irgendwie", "iwas": "irgendwas", "iwo": "irgendwo",
+    "iwer": "irgendwer", "jmd": "jemand", "wrs": "wahrscheinlich",
+}  # fmt: skip
+
+
+def expand_shorthand(
+    text: str,
+    custom: Mapping[str, str] | None = None,
+    *,
+    keep: Iterable[str] = (),
+) -> str:
+    """Replace whole-word chat abbreviations (any case) with their spoken form.
+
+    ``custom`` adds to or overrides :data:`ABBREVIATIONS`; an empty value disables
+    an entry. ``[audio tags]`` and the exact strings in ``keep`` (mentioned names,
+    so a friend called "Ty" is not read as "thanks") are left untouched.
+    """
+    table = dict(ABBREVIATIONS)
+    for key, value in (custom or {}).items():
+        if word := key.strip().lower():
+            table[word] = value.strip() if isinstance(value, str) else ""
+    table = {k: v for k, v in table.items() if v}
+    if not table:
+        return text
+
+    protected = [TAG_RE.pattern, *(rf"(?<!\w){re.escape(n)}(?!\w)" for n in keep if n)]
+    words = "|".join(map(re.escape, sorted(table, key=len, reverse=True)))
+    pattern = rf"(?P<keep>{'|'.join(protected)})|(?<!\w)(?P<word>(?i:{words}))(?!\w)"
+
+    def replace(m: re.Match[str]) -> str:
+        if m.group("keep"):
+            return m.group(0)
+        return table.get(m.group("word").lower(), m.group(0))
+
+    return re.sub(pattern, replace, text)
+
+
 # ------------------------------------------------------------------ truncation
 
 _SENTENCE_END_RE = re.compile(r"[.!?…](?=\s)")
@@ -297,6 +360,8 @@ def sanitize(
     skip_overlong: bool = False,
     custom_emoji_mode: Literal["name", "remove"] = "name",
     allow_tag_only: bool = False,
+    expand_abbreviations: bool = True,
+    custom_abbreviations: Mapping[str, str] | None = None,
 ) -> SanitizedMessage | None:
     """Full message -> TTS text pipeline. Returns ``None`` if nothing should be spoken.
 
@@ -339,6 +404,11 @@ def sanitize(
     tag_only_ok = allow_tag_only and tag_source != "none"
     if not tag_only_ok and not _SPEAKABLE_RE.search(TAG_RE.sub("", text)):
         return None
+
+    # Before truncating, so the expanded text still respects ``max_chars``.
+    if expand_abbreviations:
+        spoken_names = (_WS_RE.sub(" ", strip_emoji(n)).strip() for n in (names or {}).values())
+        text = expand_shorthand(text, custom_abbreviations, keep=spoken_names)
 
     text, truncated = truncate(text, max_chars)
     if truncated and skip_overlong:
