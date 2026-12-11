@@ -1,5 +1,5 @@
 # Discord TTS (ElevenLabs) Version B0.2
-!NOTE: The Better Discord Plugin is currently not in a functional state and there are no plans on a fix for now
+!NOTE: The Better Discord Plugin is currently not in a functional state and there are no plans on a fix for now!
 
 Reads a friend's Discord messages aloud with ElevenLabs voices, with low latency:
 
